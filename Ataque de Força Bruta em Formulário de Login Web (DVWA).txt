@@ -1,0 +1,142 @@
+=================================================
+PROJETO 1 - CYBERSECURITY
+Ataque de Força Bruta em Formulário de Login Web (DVWA)
+=================================================
+
+Depois do teste com FTP, fui para o próximo alvo da minha lista: o
+formulário de login do DVWA (Damn Vulnerable Web Application), que
+roda dentro do próprio Metasploitable, em
+http://192.168.56.102/dvwa/login.php.
+
+---
+
+Antes de tentar qualquer ataque automatizado, abri a página no
+navegador e usei as Ferramentas do Desenvolvedor (F12) para ver como
+o formulário realmente enviava os dados. Na aba Network, depois de
+tentar logar com um usuário e senha de teste, vi a requisição POST
+enviada para login.php com estes campos:
+
+username: "edu"
+password: "123"
+Login: "Login"
+
+E a página mostrou a mensagem "Login failed" quando a senha estava
+errada. Essas três informações (campos do formulário + mensagem de
+erro) são exatamente o que uma ferramenta de força bruta precisa para
+saber como montar cada tentativa.
+
+---
+
+Reaproveitei as mesmas wordlists criadas no teste anterior:
+
+users.txt → user, msfadmin, admin, root
+pass.txt  → 123456, password, qwerty, msfadmin
+
+---
+
+Minha primeira tentativa de comando foi:
+
+medusa -h 192.168.56.102 -U users.txt -P pass.txt -M http \
+-m PAGE:'/dvwa/login.php' \
+-m FORM:'username=^USER^&password=^PASS^&Login=Login' \
+-m 'FAIL=Login failed' -t 6
+
+O resultado veio cheio de avisos:
+
+WARNING: Invalid method: PAGE.
+WARNING: Invalid method: FORM.
+WARNING: Invalid method: FAIL=Login failed.
+
+E, mesmo assim, ele "encontrou sucesso" em praticamente todas as
+combinações testadas - o que não fazia sentido nenhum. Entendi que o
+módulo -M http é genérico e não sabe interpretar os parâmetros PAGE,
+FORM e FAIL. Sem conseguir ler essas instruções, ele simplesmente
+considerou qualquer resposta do servidor como "sucesso", porque a
+página sempre responde normalmente, com login certo ou errado. Foi
+um falso positivo completo: nenhuma daquelas credenciais estava de
+fato confirmada.
+
+---
+
+Corrigi para o módulo certo, feito especificamente para formulários
+web:
+
+medusa -h 192.168.56.102 -U users.txt -P pass.txt -M web-form \
+-m FORM:'/dvwa/login.php:username=^USER^&password=^PASS^&Login=Login:F=Login failed' \
+-t 6
+
+Dessa vez os warnings sumiram, mas apareceu um novo erro, em toda
+tentativa:
+
+ERROR: The answer was NOT successfully received, understood, and
+accepted while trying user X: error code 404
+
+---
+
+Para investigar a causa, testei duas hipóteses manualmente com curl,
+sem o Medusa:
+
+1) Se o formulário exigia um token anti-CSRF (comum em formulários de
+login mais protegidos):
+
+curl -v http://192.168.56.102/dvwa/login.php 2>&1 | grep -i token
+
+Não retornou nenhum resultado - ou seja, não existe token nesse
+formulário, então não era essa a causa.
+
+2) Se o servidor realmente aceitava um POST de login, simulando a
+mesma requisição que o Medusa deveria fazer:
+
+curl -v -d "username=admin&password=password&Login=Login" http://192.168.56.102/dvwa/login.php
+
+A resposta veio como:
+
+< HTTP/1.1 302 Found
+< Location: index.php
+
+Um redirecionamento (302) para index.php é exatamente o que acontece
+quando o login dá certo no DVWA (login errado mantém a pessoa na
+própria página). Isso confirmou duas coisas ao mesmo tempo: que a
+credencial admin/password (a credencial padrão conhecida do DVWA)
+realmente funciona, e que o servidor aceita esse tipo de requisição
+sem exigir nada a mais (sem token, sem cookie prévio).
+
+---
+
+Com CSRF e sessão descartados, cheguei à conclusão de que o problema
+é uma limitação do próprio Medusa (módulo web-form) ao lidar com esse
+servidor específico - um Apache/PHP bem antigo (de 2008), rodando com
+Transfer-Encoding: chunked, que ferramentas mais antigas às vezes não
+interpretam bem. Reparando na saída completa do ataque, percebi que o
+Medusa nem chegou a testar todos os 4 usuários da wordlist: ele parou
+no meio, depois de várias tentativas darem o mesmo erro 404 seguidas,
+sem nunca chegar até a combinação admin/password - que, aliás, já
+estava presente nas minhas wordlists desde o início.
+
+---
+
+CONCLUSÃO
+
+A vulnerabilidade (credencial fraca e padrão admin/password no login
+do DVWA) foi confirmada, mas não através do Medusa, e sim por meio de
+teste manual com curl, após o Medusa apresentar uma limitação técnica
+real ao atacar esse tipo de servidor legado. Isso demonstra que:
+- A ferramenta automatizada nem sempre funciona de primeira contra
+  todo tipo de alvo, principalmente servidores antigos ou mal
+  documentados;
+- Entender a requisição HTTP manualmente (com curl ou pelo DevTools
+  do navegador) é uma habilidade essencial para diagnosticar esse
+  tipo de falha e confirmar uma vulnerabilidade mesmo quando a
+  ferramenta "pronta" falha.
+
+VULNERABILIDADE IDENTIFICADA
+- Login do DVWA aceitando credencial padrão (admin/password), sem
+  limitação de tentativas.
+
+MITIGAÇÃO RECOMENDADA
+- Trocar a senha padrão por uma senha forte
+- Implementar bloqueio de conta após tentativas de login malsucedidas
+- Usar autenticação multifator quando possível
+
+Teste feito em ambiente próprio e controlado (Kali + Metasploitable),
+só para fins de estudo.
